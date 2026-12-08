@@ -30,7 +30,10 @@
     "device": {
       "abort": {
         "already_configured": "This device is already added.",
-        "reconfigure_successful": "The device was updated."
+        "reconfigure_successful": "The device was updated.",
+        "already_paired": "The device is paired: it went on under its pairing after asking to pair again.",
+        "device_removed": "The device was removed meanwhile.",
+        "re_pair_started": "Pairing is open for 10 minutes. The device pairs on its next call, or press its button now. It keeps working on its old pairing until then."
       },
       "entry_type": "Device",
       "error": {
@@ -56,7 +59,7 @@
           "description": "This device is built for {device_region}, but the network uses {network_region}. It will not be heard unless the radios match. Add it anyway?",
           "title": "Different region"
         },
-        "user": {
+        "code": {
           "data": {
             "name": "Name",
             "pairing_code": "Pairing code"
@@ -66,7 +69,23 @@
             "pairing_code": "The CS:1:... code inside the battery compartment or on the insert."
           },
           "description": "After adding the device, press its button within 10 minutes. It pairs through any of your proxies within range. If the 10 minutes pass, press the device's *Start pairing* button in Home Assistant first.\n\nA second-hand device must be factory reset first: hold its button for 10 seconds."
+        },
+        "pick": {
+          "title": "Add device",
+          "description": "These devices nearby are waiting to be paired. Their names are reported by the devices themselves and are not checked until you enter a pairing code.",
+          "data": {
+            "device": "Device"
+          }
+        },
+        "confirm_re_pair": {
+          "title": "Pair again",
+          "description": "{name} is already paired. Pair it again? It keeps working on the old pairing until the new one completes."
         }
+      },
+      "create_entry": {
+        "matches": "Code matches. It pairs on the device's next call, within 40 s, or press its button now.",
+        "other_device": "This code is for a different device. Waiting for that one: power it on or press its button.",
+        "waiting": "Waiting for the device: power it on or press its button."
       }
     },
     "proxy": {
@@ -246,6 +265,12 @@
     },
     "re_pair_message": {
       "message": "{name} ({hint}) lost its pairing and asks to be paired again. It is not answered until you confirm: open [Connect Sensors]({link}) and choose Add device."
+    },
+    "nearby_label": {
+      "message": "{hint}, heard {age} ago, {rssi} dBm"
+    },
+    "re_pair_label": {
+      "message": "{name} (paired), wants to pair again"
     }
   },
   "issues": {
@@ -337,6 +362,11 @@
       "options": {
         "eu868": "EU868 (provisional, untested)",
         "us915": "US915"
+      }
+    },
+    "add_device": {
+      "options": {
+        "other": "Another device"
       }
     }
   },

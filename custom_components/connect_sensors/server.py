@@ -1845,15 +1845,32 @@ class NetworkServer(asyncio.DatagramProtocol):
         shown literally (02 section 11.1)."""
         shown = {"hint": _markdown_literal(hint.decode("ascii")), "link": NEARBY_LINK}
         if known is None:
-            title, message = self._text("nearby_title"), self._text("nearby_message", shown)
+            title, message = self.text("nearby_title"), self.text("nearby_message", shown)
         else:
-            title = self._text("re_pair_title", {"name": known.name})
-            message = self._text("re_pair_message", shown | {"name": _markdown_literal(known.name)})
+            title = self.text("re_pair_title", {"name": known.name})
+            message = self.text("re_pair_message", shown | {"name": _markdown_literal(known.name)})
         persistent_notification.async_create(self.hass, message, title, _notification_id(key))
 
-    def _text(self, key: str, placeholders: Mapping[str, str] | None = None) -> str:
+    def text(self, key: str, placeholders: Mapping[str, str] | None = None) -> str:
+        """Translated text kept under strings.json's exceptions, in HA's language."""
         text = self._texts.get(f"component.{DOMAIN}.exceptions.{key}.message", key)
         return text.format(**placeholders) if placeholders else text
+
+    @callback
+    def match_nearby(self, code: Mapping[str, str], picked: bytes | None) -> str:
+        """Whether a pairing code's root keys verify a held nearby JOIN (design 5.3):
+        "matches"; "other_device" if the picked entry is still held and none matches;
+        else "waiting". Nothing is built from the frame: the sensor's next JOIN pairs."""
+        keys = cs.keys_from(bytes.fromhex(code["k_root"]), bytes.fromhex(code["dev_eui"]))
+        for entry in self.nearby.values():
+            if entry.kind != "nearby":
+                continue
+            try:
+                cs.open_frame(keys, entry.frame)
+            except Exception:  # InvalidTag or ValueError: not this device
+                continue
+            return "matches"
+        return "other_device" if picked is not None and picked in self.nearby else "waiting"
 
     def _drop_nearby(self, key: bytes) -> None:
         """Remove an entry and its notification. The caller tells listeners."""
