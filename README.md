@@ -9,7 +9,7 @@ It listens for `cs_proxy` nodes on UDP, pairs sensors by their pairing code, and
 their readings into entities. The protocol itself comes from the
 [`connectsensors`](https://pypi.org/project/connectsensors/) package.
 
-**Status:** 0.2.3. Federation through mailbox servers arrived in 0.2.0; 0.2.2 added the pairing deadline and clock correction; 0.2.3 needs connectsensors 0.4.3. Changes by version are in [CHANGELOG.md](CHANGELOG.md). The protocol and this integration are drafts.
+**Status:** 0.3.0. Federation through mailbox servers arrived in 0.2.0; 0.2.2 added the pairing deadline and clock correction; 0.3.0 lists devices nearby and pairs a known device again with a confirmation, and needs connectsensors 0.5.0. Changes by version are in [CHANGELOG.md](CHANGELOG.md). The protocol and this integration are drafts.
 
 ## Install with HACS
 
@@ -31,16 +31,24 @@ Without HACS, copy `custom_components/connect_sensors` into your configuration's
    it shows (with the generated key and Home Assistant's address) into the proxy's
    ESPHome configuration and install it. The proxy appears as a device when its first
    `HELLO` arrives. **Show configuration** on the proxy shows the snippet again.
-3. **Devices.** **Add device**, type the `CS:1:...` pairing code from inside the
-   battery compartment, then press the device's button. The device's *Pairing*
+3. **Devices.** Power the device on, or press its button: for 10 minutes it asks to
+   be paired, and Home Assistant shows a *New Connect Sensors device nearby*
+   notification. **Add device** lists the devices nearby by the name they report;
+   pick yours and paste the `CS:1:...` pairing code from inside the battery
+   compartment. It pairs on its next call, within about 40 seconds. Its *Pairing*
    entity goes from *Waiting for button press* to *Exchanging keys* to *Paired*, and
    its entities appear: those its profile lists straight away, others with the first
-   readings that carry them. Press the button within 10 minutes of adding the device;
-   after that the pairing shows *Expired* and the button press is ignored. The
-   device's *Start pairing* button gives another 10 minutes.
+   readings that carry them. You can also enter the code first (*Another device*),
+   then power the device on or press its button within 10 minutes; after that the
+   pairing shows *Expired*, and the device's *Start pairing* button gives another 10
+   minutes.
 4. **Removing a device** sends it `LEAVE` on its next uplink, if it is reachable, so it
    returns to unpaired. Home Assistant forgets it once it acknowledges, or after 48
    hours. Adding it again later just needs its pairing code and a button press.
+
+A device Home Assistant knows that asks to be paired again, after a factory reset or
+after its pairing expired, shows *\<name\> wants to pair again*. Confirm it in **Add
+device**; no code is needed, and a paired device keeps its entities.
 
 A device that was paired with another server, including `cs_testserver.py`, must be
 factory reset first: hold its button for 10 seconds. If you forget, pairing stalls and
