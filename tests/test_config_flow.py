@@ -13,6 +13,7 @@ from homeassistant.const import CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
+from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -395,3 +396,83 @@ async def test_re_pair_confirm_stale(
     result = await _configure(hass, result["flow_id"], {})
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "device_removed"
+
+
+async def test_removed_device_added_again(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """A removed device that was reset asks to pair again: picking it asks for its code
+    (it has no device left to keep), the code matches, and its next JOIN pairs it."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    hass.config_entries.async_remove_subentry(loaded, "device1")
+    await hass.async_block_till_done()
+    sensor.pairing.factory_reset()
+    frame = sensor.join(b"CS.CONTACT-1 Front door")
+    await _heard(proxy, frame)
+    result = await _open_device_flow(hass, loaded)
+    assert _options(result)[frame[2:14].hex()] == "Front door (removed), asks to be added again"
+    result = await _configure(hass, result["flow_id"], {"device": frame[2:14].hex()})
+    assert result["step_id"] == "code"
+    result = await _configure(hass, result["flow_id"], {CONF_PAIRING_CODE: PAIRING_CODE})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["description"] == "matches"
+    await hass.async_block_till_done()
+    rx = proxy.uplink(frame)
+    assert sensor.key_exchange(await answer(proxy, rx)) == "accept"
+    rx = proxy.uplink(sensor.uplink(cs.T_HEARTBEAT_CONFIRMED, full_state(0), cs.UF_DL_ACK))
+    sensor.downlink(await answer(proxy, rx))
+    assert sensor.pairing.state == "PAIRED"
+
+
+async def test_confirm_after_paired_another_way(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """Two Add device flows confirm the same re-pair request: the second, after the
+    device has paired, aborts "already_paired" and opens nothing (Review Focus 5)."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    sensor.pairing.factory_reset()
+    frame = sensor.join(b"CS.CONTACT-1 Front door")
+    await _heard(proxy, frame)
+    first = await _open_device_flow(hass, loaded)
+    second = await _open_device_flow(hass, loaded)
+    first = await _configure(hass, first["flow_id"], {"device": frame[2:14].hex()})
+    second = await _configure(hass, second["flow_id"], {"device": frame[2:14].hex()})
+    first = await _configure(hass, first["flow_id"], {})
+    assert first["reason"] == "re_pair_started"
+    rx = proxy.uplink(frame)
+    assert sensor.key_exchange(await answer(proxy, rx)) == "accept"
+    rx = proxy.uplink(sensor.uplink(cs.T_HEARTBEAT_CONFIRMED, full_state(0), cs.UF_DL_ACK))
+    sensor.downlink(await answer(proxy, rx))
+    await hass.async_block_till_done()
+    second = await _configure(hass, second["flow_id"], {})
+    assert second["type"] is FlowResultType.ABORT
+    assert second["reason"] == "already_paired"
+    assert loaded.runtime_data.devices[DEV_EUI].pairing_deadline is None
+
+
+async def test_unpaired_device_asks_to_pair(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """A device added but never paired (its code expired) that asks is offered as
+    asking to pair, confirmed without the code, and never called paired."""
+    await proxy.connect()
+    await wall.advance(timedelta(minutes=10, seconds=5))
+    proxy.hello()
+    await proxy.recv(cs.M_SERVER_STATUS)
+    frame = sensor.join(b"CS.CONTACT-1 Front door")
+    await _heard(proxy, frame)
+    result = await _open_device_flow(hass, loaded)
+    assert _options(result)[frame[2:14].hex()] == "Front door (not paired yet), asks to pair"
+    result = await _configure(hass, result["flow_id"], {"device": frame[2:14].hex()})
+    assert result["step_id"] == "confirm_pair"
+    assert result["description_placeholders"] == {"name": "Front door"}
+    result = await _configure(hass, result["flow_id"], {})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "pairing_started"
+    assert loaded.runtime_data.devices[DEV_EUI].pairing_open(dt_util.utcnow())

@@ -512,3 +512,23 @@ async def test_hint_escaped(
     message = note["message"]
     assert "[x](" not in message and "<img>" not in message
     assert r"ESPHOME \[x\]\(http\:\/\/e\) \<img\>" in message
+
+
+async def test_unpaired_device_notification(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """A device whose code was entered but that never paired asks to pair, not to pair
+    again: its notification does not call it paired."""
+    await proxy.connect()
+    await wall.advance(timedelta(minutes=10, seconds=5))
+    proxy.hello()
+    await proxy.recv(cs.M_SERVER_STATUS)
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [note] = notifications(hass).values()
+    assert note["title"] == "Front door wants to pair"
+    assert "again" not in note["message"]

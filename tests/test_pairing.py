@@ -212,8 +212,10 @@ async def test_start_pairing_rearms(
     assert state_of(hass, PAIRING).state == "paired"
     assert state_of(hass, PAIRING).attributes["deadline"] is None
 
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises(ServiceValidationError) as err:
         await start_pairing(hass)
+    # The way to pair it again is its code in Add device, then a confirmation.
+    assert "Add device" in str(err.value)
     assert state_of(hass, PAIRING).state == "paired"
 
 

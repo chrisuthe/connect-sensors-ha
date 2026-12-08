@@ -33,7 +33,8 @@
         "reconfigure_successful": "The device was updated.",
         "already_paired": "The device is paired: it went on under its pairing after asking to pair again.",
         "device_removed": "The device was removed meanwhile.",
-        "re_pair_started": "Pairing is open for 10 minutes. The device pairs on its next call, or press its button now. It keeps working on its old pairing until then."
+        "re_pair_started": "Pairing is open for 10 minutes. The device pairs on its next call, or press its button now. It keeps working on its old pairing until then.",
+        "pairing_started": "Pairing is open for 10 minutes. The device pairs on its next call, or press its button now."
       },
       "entry_type": "Device",
       "error": {
@@ -80,6 +81,10 @@
         "confirm_re_pair": {
           "title": "Pair again",
           "description": "{name} is already paired. Pair it again? It keeps working on the old pairing until the new one completes."
+        },
+        "confirm_pair": {
+          "title": "Pair device",
+          "description": "{name} is asking to be paired. Its pairing code is already entered. Pair it now?"
         }
       },
       "create_entry": {
@@ -252,7 +257,7 @@
       "message": "The value does not fit a {kind} reading."
     },
     "already_paired": {
-      "message": "{name} is already paired. To pair it again, remove it and add it with its pairing code."
+      "message": "{name} is already paired. To pair it again, enter its pairing code in Add device and confirm."
     },
     "nearby_title": {
       "message": "New Connect Sensors device nearby"
@@ -271,6 +276,18 @@
     },
     "re_pair_label": {
       "message": "{name} (paired), wants to pair again"
+    },
+    "pair_title": {
+      "message": "{name} wants to pair"
+    },
+    "pair_message": {
+      "message": "{name} ({hint}) is asking to be paired. Its code is already entered, so it only needs your confirmation: open [Connect Sensors]({link}) and choose Add device."
+    },
+    "pair_label": {
+      "message": "{name} (not paired yet), asks to pair"
+    },
+    "removed_label": {
+      "message": "{name} (removed), asks to be added again"
     }
   },
   "issues": {

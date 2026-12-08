@@ -881,6 +881,9 @@ class NetworkServer(asyncio.DatagramProtocol):
                 if left is not None:
                     self._identified.clear()
                     self._rebuild_tags()
+                    # It may have been reset since: its code, entered again, is the
+                    # user's confirmation to pair it again (04 section 4.4 step 1).
+                    self.async_start_pairing(device, re_pair_paired=True)
                 if not initial:
                     async_dispatcher_send(
                         self.hass, signal_device_added(self.entry.entry_id), device
@@ -1847,8 +1850,13 @@ class NetworkServer(asyncio.DatagramProtocol):
         if known is None:
             title, message = self.text("nearby_title"), self.text("nearby_message", shown)
         else:
-            title = self.text("re_pair_title", {"name": known.name})
-            message = self.text("re_pair_message", shown | {"name": _markdown_literal(known.name)})
+            # A device whose code was entered but never paired asks to pair, not again.
+            again = known.state == STATE_PAIRED or known.eui in self.leaving
+            title = self.text("re_pair_title" if again else "pair_title", {"name": known.name})
+            message = self.text(
+                "re_pair_message" if again else "pair_message",
+                shown | {"name": _markdown_literal(known.name)},
+            )
         persistent_notification.async_create(self.hass, message, title, _notification_id(key))
 
     def text(self, key: str, placeholders: Mapping[str, str] | None = None) -> str:
@@ -1863,6 +1871,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         else "waiting". Nothing is built from the frame: the sensor's next JOIN pairs."""
         keys = cs.keys_from(bytes.fromhex(code["k_root"]), bytes.fromhex(code["dev_eui"]))
         for entry in self.nearby.values():
+            if entry.kind == "re_pair" and entry.dev_eui == code["dev_eui"]:
+                return "matches"  # verified under these keys when it was heard
             if entry.kind != "nearby":
                 continue
             try:

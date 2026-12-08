@@ -308,6 +308,7 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
     _name: str
     _picked: bytes | None = None
     _re_pair_key: bytes | None = None
+    _re_pair_fcnt: int | None = None
     _re_pair_eui: str
 
     def _server(self) -> NetworkServer | None:
@@ -330,9 +331,18 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
             entry = held.get(choice)
             if choice != "other":
                 self._picked = bytes.fromhex(choice)
-            if entry is not None and entry.kind == "re_pair" and entry.dev_eui is not None:
+            if (
+                entry is not None
+                and entry.kind == "re_pair"
+                and entry.dev_eui is not None
+                and server is not None
+                and entry.dev_eui in server.devices
+            ):
+                h = cs.parse_header(entry.frame)
                 self._re_pair_key, self._re_pair_eui = entry.key, entry.dev_eui
+                self._re_pair_fcnt = h.fcnt if h is not None else None
                 return await self.async_step_confirm_re_pair()
+            # A nearby device, or one removed here: it is added with its code.
             return await self.async_step_code()
         assert server is not None
         options = [SelectOptionDict(value=k, label=self._label(server, e)) for k, e in held.items()]
@@ -355,9 +365,11 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
     @staticmethod
     def _label(server: NetworkServer, entry: NearbyDevice) -> str:
         if entry.kind == "re_pair" and entry.dev_eui is not None:
-            device = server.devices.get(entry.dev_eui)
-            if device is not None:
-                return server.text("re_pair_label", {"name": device.name})
+            if (device := server.devices.get(entry.dev_eui)) is not None:
+                key = "re_pair_label" if device.state == STATE_PAIRED else "pair_label"
+                return server.text(key, {"name": device.name})
+            if (left := server.leaving.get(entry.dev_eui)) is not None:
+                return server.text("removed_label", {"name": left.name})
         age = int((_utcnow() - entry.first_heard).total_seconds())
         return server.text(
             "nearby_label",
@@ -367,24 +379,34 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
     async def async_step_confirm_re_pair(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Pair a known device again with the keys already held (04 section 4.4 step 1)."""
+        """Pair a known device with the keys already held (04 section 4.4 step 1): again
+        if it is paired, or now if its code was entered and it never paired."""
         server = self._server()
         device = server.devices.get(self._re_pair_eui) if server else None
         if server is None or device is None:
             return self.async_abort(reason="device_removed")
+        paired = device.state == STATE_PAIRED
         if user_input is None:
             return self.async_show_form(
-                step_id="confirm_re_pair", description_placeholders={"name": device.name}
+                step_id="confirm_re_pair" if paired else "confirm_pair",
+                description_placeholders={"name": device.name},
             )
+        started = "re_pair_started" if paired else "pairing_started"
         if self._re_pair_key is not None:
             result = server.async_confirm_re_pair(self._re_pair_key)
             if result == "already_paired":
                 return self.async_abort(reason="already_paired")
             if result == "started":
-                return self.async_abort(reason="re_pair_started")
+                return self.async_abort(reason=started)
+            # The entry is gone. A device that went on under a pairing after its JOIN
+            # paired another way meanwhile (Review Focus 5).
+            if paired and self._re_pair_fcnt is not None and device.last_fcnt > self._re_pair_fcnt:
+                return self.async_abort(reason="already_paired")
         # From a code, or the entry expired while the form was open: the user said yes.
         server.async_start_pairing(device, re_pair_paired=True)
-        return self.async_abort(reason="re_pair_started")
+        return self.async_abort(reason=started)
+
+    async_step_confirm_pair = async_step_confirm_re_pair
 
     async def async_step_code(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         """Enter the pairing code and a name."""
