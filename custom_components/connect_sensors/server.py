@@ -384,7 +384,6 @@ class Device:
         self.pairing_deadline: datetime | None = _utcnow() + PAIRING_DEADLINE
         self.expired = False
         # A JOIN from an expired device is recognized and logged once per expiry.
-        self.expired_join_logged = False
         # The last clock skew found (07 section 4, step 7): epochs off, and when.
         self.clock_skew: dict[str, Any] | None = None
         # When a clock correction last went out (07 section 5, limited per device).
@@ -1098,7 +1097,6 @@ class NetworkServer(asyncio.DatagramProtocol):
             return False
         device.pairing_deadline = _utcnow() + PAIRING_DEADLINE
         device.expired = False
-        device.expired_join_logged = False
         _LOGGER.info("%s: pairing started; press its button within 10 minutes", device.name)
         self._save_soon()
         async_dispatcher_send(self.hass, signal_device_update(device.eui))
@@ -1553,10 +1551,8 @@ class NetworkServer(asyncio.DatagramProtocol):
             return
         proxy.uplinks += 1
         reception = Reception(proxy, boot_id, u["rx_time_us"], u["rssi"], u["snr"], u["flags"])
-        identified = self._identify(frame, h, now_ms)
+        identified = self._identify(frame, h, now_ms, reception=reception)
         if identified is None:
-            if h.ftype == cs.T_JOIN:
-                self._heard_join(frame, reception)
             # No device of ours verified it: a neighbour's, perhaps (09 section 6.1).
             if self.federation is not None and not proxy.radio_mismatch:
                 self.federation.heard(
@@ -1663,10 +1659,17 @@ class NetworkServer(asyncio.DatagramProtocol):
             self._unanswered.pop(tx.frame, None)
 
     def _identify(
-        self, frame: bytes, h: cs.ParsedHeader, now_ms: int, local: bool = True
+        self,
+        frame: bytes,
+        h: cs.ParsedHeader,
+        now_ms: int,
+        local: bool = True,
+        reception: Reception | None = None,
     ) -> tuple[Device, cs.DeviceKeys, bytes] | None:
         """07 section 4, step 4. Copies reuse the first copy's identification. A frame
-        that is not local (a federated one) is identified by lookup only (4.4)."""
+        that is not local (a federated one) is identified by lookup only (4.4). A local
+        JOIN that no device takes is kept as a nearby entry, or as a known device's
+        request to pair again."""
         self._identified = {
             f: v for f, v in self._identified.items() if now_ms - v[1] < cs.FRAME_MEMORY_MS
         }
@@ -1703,37 +1706,42 @@ class NetworkServer(asyncio.DatagramProtocol):
                     _LOGGER.debug("%s: frame %s found by trial decryption", device.name, h.fcnt)
                     self._identified[frame] = (device, now_ms)
                     return opened
-            if h.ftype == cs.T_JOIN and self._expired_join(frame):
-                return None
+            if h.ftype == cs.T_JOIN and reception is not None:
+                if (device := self._known_join(frame)) is not None:
+                    # Counters never repeat, even across a factory reset (08 section
+                    # 9): an older JOIN is a replay, ignored.
+                    if h.fcnt > device.last_fcnt:
+                        self._heard_join(frame, reception, device)
+                    return None
+                self._heard_join(frame, reception)
         self.foreign_frames += 1
         return None
 
-    def _expired_join(self, frame: bytes) -> bool:
-        """A JOIN from a device whose pairing expired: logged, then ignored. Each expiry
-        tries the root key until it is seen once, so the user learns why nothing
-        happens; after that the key is not tried at all."""
+    def _known_join(self, frame: bytes) -> Device | None:
+        """The device whose root keys verify a JOIN that no open pairing took: one that
+        is paired, being removed, or whose pairing expired or needs a re-pair."""
         now = _utcnow()
-        for device in self.devices.values():
-            if device.state == STATE_PAIRED or device.pairing_open(now):
+        for eui, device in self._all_devices():
+            if device.pairing_open(now):
                 continue
-            if device.expired_join_logged:
+            if not (
+                device.state == STATE_PAIRED
+                or eui in self.leaving
+                or device.expired
+                or device.re_pair
+            ):
                 continue
             try:
                 cs.open_frame(device.root_keys, frame)
             except Exception:  # InvalidTag or ValueError: not this device
                 continue
-            device.expired_join_logged = True
-            _LOGGER.warning(
-                "%s: button pressed after its pairing expired; ignored. Use its Start "
-                "pairing button, then press the device's button again",
-                device.name,
-            )
-            return True
-        return False
+            return device
+        return None
 
-    def _heard_join(self, frame: bytes, reception: Reception) -> None:
-        """A local JOIN no device verified: kept as a nearby entry by its hint (02
-        section 11.1). One whose hint is malformed was counted as foreign; no entry."""
+    def _heard_join(self, frame: bytes, reception: Reception, known: Device | None = None) -> None:
+        """A local JOIN kept as an entry by its hint (02 section 11.1): a nearby sensor,
+        or a known device asking to pair again. One whose hint is malformed was counted
+        as foreign; no entry."""
         hint = cs.join_hint_of(frame)
         if hint is None:
             return
@@ -1744,11 +1752,13 @@ class NetworkServer(asyncio.DatagramProtocol):
             if len(self.nearby) >= NEARBY_MAX:
                 oldest = min(self.nearby.values(), key=lambda e: e.last_heard)
                 del self.nearby[oldest.key]
+            if known is not None:
+                _LOGGER.info("%s asks to be paired again", known.name)
             self.nearby[key] = NearbyDevice(
                 key=key,
-                kind="nearby",
+                kind="nearby" if known is None else "re_pair",
                 hint=hint,
-                dev_eui=None,
+                dev_eui=None if known is None else known.eui,
                 proxy=reception.proxy.subentry_id,
                 rssi=reception.rssi,
                 snr=reception.snr,

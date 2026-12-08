@@ -13,10 +13,16 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.connect_sensors.const import CONF_KEY, NEARBY_MAX, SIGNAL_NEARBY
+from custom_components.connect_sensors.const import (
+    BOOTSTRAP_PER_MINUTE,
+    CONF_KEY,
+    NEARBY_MAX,
+    SIGNAL_NEARBY,
+)
 from custom_components.connect_sensors.server import NetworkServer
 
-from .conftest import WallClock
+from .common import pair
+from .conftest import DEV_EUI, WallClock
 from .sim import SimProxy, SimSensor
 
 HINT = b"ESPHOME lora-door-rc52"
@@ -191,3 +197,107 @@ async def test_federated_join_no_entry(
     assert h is not None
     server.federated_uplink(frame, h, [], 0)
     assert server.nearby == {}
+
+
+async def test_factory_reset_device_asks_to_re_pair(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """A paired device reset at the factory sends a JOIN under its root key: one re-pair
+    entry for it, with its hint, and no answer until the user confirms."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    sensor.pairing.factory_reset()
+    frame = sensor.join(HINT)
+    proxy.uplink(frame)
+    proxy.uplink(frame)  # a second proxy's copy, or a retransmission: still one entry
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    assert entry.kind == "re_pair" and entry.dev_eui == DEV_EUI
+    assert entry.hint == HINT and entry.key == frame[2:14]
+
+
+async def test_expired_device_asks_to_re_pair(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """A JOIN after the code's 10 minutes ran out is a re-pair request, not ignored."""
+    await proxy.connect()
+    server: NetworkServer = loaded.runtime_data
+    await wall.advance(timedelta(minutes=10, seconds=5))
+    assert server.devices[DEV_EUI].expired
+    proxy.hello()
+    await proxy.recv(cs.M_SERVER_STATUS)
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    assert entry.kind == "re_pair" and entry.dev_eui == DEV_EUI
+
+
+async def test_leaving_device_asks_to_re_pair(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """A device removed in Home Assistant, still waiting for its LEAVE, that sends a JOIN
+    asks to be paired again."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    hass.config_entries.async_remove_subentry(loaded, "device1")
+    await hass.async_block_till_done()
+    server: NetworkServer = loaded.runtime_data
+    assert DEV_EUI in server.leaving
+    sensor.pairing.factory_reset()
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    assert entry.kind == "re_pair" and entry.dev_eui == DEV_EUI
+
+
+async def test_replayed_join_ignored(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """A JOIN from before the device's last uplink (fcnt <= last_fcnt) is a replay: no
+    entry, and not counted as foreign."""
+    await proxy.connect()
+    old = sensor.join(HINT)  # recorded, never sent until now
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    foreign = server.foreign_frames
+    proxy.uplink(old)
+    await proxy.nothing()
+    assert server.nearby == {}
+    assert server.foreign_frames == foreign
+
+
+async def test_known_join_rate_limited(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past 50 bootstrap frames a minute a JOIN is dropped unprocessed (02 section
+    11.3): no entry, and no key is tried on it."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    for n in range(BOOTSTRAP_PER_MINUTE):
+        proxy.uplink(other(n).join(HINT))
+    await proxy.nothing()
+    tried: list[bytes] = []
+    real_open = cs.open_frame
+
+    def counting_open(keys: cs.DeviceKeys, frame: bytes) -> object:
+        tried.append(frame)
+        return real_open(keys, frame)
+
+    monkeypatch.setattr(cs, "open_frame", counting_open)
+    sensor.pairing.factory_reset()
+    frame = sensor.join(HINT)
+    proxy.uplink(frame)
+    await proxy.nothing()
+    assert frame[2:14] not in server.nearby
+    assert all(e.kind == "nearby" for e in server.nearby.values())
+    assert tried == []

@@ -19,7 +19,6 @@ from .sim import SimProxy, SimSensor
 
 PAIRING = "sensor.front_door_pairing"
 START_PAIRING = "button.front_door_start_pairing"
-IGNORED = "button pressed after its pairing expired; ignored"
 
 
 async def reconnect(proxy: SimProxy) -> None:
@@ -130,10 +129,9 @@ async def test_pairing_expires(
     proxy: SimProxy,
     sensor: SimSensor,
     wall: WallClock,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """10 minutes after the code was entered the pairing expires (04 section 4.2): its
-    root key is no longer tried, and a JOIN is ignored and logged once."""
+    """10 minutes after the code was entered the pairing expires (04 section 4.2): a
+    JOIN is no longer answered; it asks to be paired again."""
     await proxy.connect()
     server: NetworkServer = loaded.runtime_data
     device = server.devices[DEV_EUI]
@@ -150,12 +148,9 @@ async def test_pairing_expires(
     foreign = server.foreign_frames
     proxy.uplink(sensor.join())
     await proxy.nothing()
-    assert caplog.text.count(IGNORED) == 1
-    # Once seen, the root key is not tried at all: the next JOIN is foreign.
-    proxy.uplink(sensor.join())
-    await proxy.nothing()
-    assert caplog.text.count(IGNORED) == 1
-    assert server.foreign_frames == foreign + 1
+    [entry] = server.async_nearby()
+    assert entry.kind == "re_pair" and entry.dev_eui == DEV_EUI
+    assert server.foreign_frames == foreign
     assert server.trial_decryptions == 0
     assert state_of(hass, PAIRING).state == "expired"
 
