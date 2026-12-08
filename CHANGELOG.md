@@ -20,6 +20,8 @@
 - A JOIN repeated through the sensor's join window is answered for as long as the
   pairing is open, at most every 4 seconds, and the server keeps answering after a
   stall is flagged.
+- **Charging.** A sensor that reports whether its battery is charging (spec 03 kind
+  `charging`) gets a diagnostic *Charging* binary sensor.
 
 ## 0.2.3
 

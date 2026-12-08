@@ -12,7 +12,11 @@ from typing import Any
 import connectsensors as cs
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, issue_registry as ir
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
 from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
@@ -23,7 +27,7 @@ from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
 from custom_components.connect_sensors.const import DOMAIN
 
-from .common import answer, full_state, pair
+from .common import answer, full_state, pair, uplink_answered
 from .conftest import (
     DEV_EUI,
     K_ROOT,
@@ -190,6 +194,41 @@ async def _last_downlink_seq(proxy: SimProxy, sensor: SimSensor, clock: Clock) -
     assert downlink_body(m)["ref_rx_time_us"] == rx
     seq: int = m["seq"]
     return seq
+
+
+async def test_charging(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+) -> None:
+    """charging on channel 0xFF is a diagnostic battery_charging binary sensor (03 section 7)."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    charging = "binary_sensor.front_door_charging"
+    assert hass.states.get(charging) is None
+
+    await uplink_answered(
+        hass,
+        proxy,
+        sensor,
+        cs.T_HEARTBEAT_CONFIRMED,
+        readings=full_state(0) + cs.encode_reading(0xFF, 0x0B, 1),
+    )
+    state = state_of(hass, charging)
+    assert state.state == STATE_ON
+    assert state.attributes["device_class"] == "battery_charging"
+    entity = er.async_get(hass).async_get(charging)
+    assert entity is not None and entity.entity_category == "diagnostic"
+
+    await uplink_answered(
+        hass,
+        proxy,
+        sensor,
+        cs.T_HEARTBEAT_CONFIRMED,
+        readings=full_state(0) + cs.encode_reading(0xFF, 0x0B, 0),
+    )
+    assert state_of(hass, charging).state == STATE_OFF
 
 
 async def test_pairing_stalled(
