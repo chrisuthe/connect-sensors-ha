@@ -171,11 +171,11 @@ class SimSensor:
         self.pairing.state = "PAIRED"
         self.fcnt = fcnt
 
-    def join(self) -> bytes:
-        """A JOIN with a fresh ephemeral key (02 section 11.1)."""
+    def join(self, hint: bytes = b"") -> bytes:
+        """A JOIN with a fresh ephemeral key and a readable hint (02 section 11.1)."""
         self.fcnt += 1
         self._priv += 1
-        return self.pairing.join(self.fcnt, bytes([self._priv]) * 32)
+        return self.pairing.join(self.fcnt, bytes([self._priv]) * 32, hint)
 
     def key_exchange(self, frame: bytes) -> str:
         """Take the server's answer to JOIN: SESSION, with the clock it sets."""

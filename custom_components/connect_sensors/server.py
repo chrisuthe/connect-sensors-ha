@@ -54,6 +54,8 @@ from .const import (
     EVENT_READING,
     EXCHANGED_TIMEOUT_S,
     LEAVE_EXPIRY_H,
+    NEARBY_EXPIRY,
+    NEARBY_MAX,
     PAIRING_DEADLINE_S,
     PROXY_TIMEOUT_S,
     REGIONS,
@@ -64,6 +66,7 @@ from .const import (
     RX1_OFFSET_US,
     RX2_OFFSET_US,
     SAVE_DELAY_S,
+    SIGNAL_NEARBY,
     SINGLE_PATH_REPAIR_H,
     SINGLE_PATH_WINDOW_H,
     SKEW_MARGIN_S,
@@ -98,6 +101,8 @@ STATE_STORAGE_VERSION = 2
 
 CONFIRMED_TYPES = frozenset({cs.T_DATA_CONFIRMED, cs.T_HEARTBEAT_CONFIRMED, cs.T_JOIN, cs.T_SYNC})
 TICK = timedelta(seconds=5)
+# Copies of one JOIN from several proxies arrive within this; its repeats are 4 s apart.
+_NEARBY_COPY = timedelta(seconds=2)
 AGE_CAP_MS = 1500
 TX_HISTORY = 20
 HOUR_MS = 3_600_000
@@ -205,6 +210,23 @@ class Reception:
     rssi: float
     snr: float
     flags: int
+
+
+@dataclass(slots=True)
+class NearbyDevice:
+    """A JOIN heard by our proxies that no device of ours verified, kept so the user
+    can add it (design pairing-discovery 5.3). The hint is unverified display text."""
+
+    key: bytes  # tag and fcnt, frame[2:14]: one per JOIN
+    kind: str  # "nearby", or "re_pair" for a device whose keys we hold
+    hint: bytes
+    dev_eui: str | None  # re_pair only
+    proxy: str  # subentry_id of the proxy with the best copy
+    rssi: float
+    snr: float
+    first_heard: datetime
+    last_heard: datetime
+    frame: bytes
 
 
 @dataclass(slots=True)
@@ -687,6 +709,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         self._started = _utcnow()
         self._started_ms = _now_ms()
         self.foreign_frames = 0
+        # JOINs no device verified, by frame[2:14] (design pairing-discovery 5.3).
+        self.nearby: dict[bytes, NearbyDevice] = {}
         # Bootstrap frames identified by trial decryption (02 section 11.3).
         self.trial_decryptions = 0
         self.options: dict[str, Any] = dict(entry.options)
@@ -983,6 +1007,7 @@ class NetworkServer(asyncio.DatagramProtocol):
         for proxy in self.proxies.values():
             async_dispatcher_send(self.hass, signal_proxy_update(proxy.subentry_id))
         self._supervise(_utcnow())
+        self._expire_nearby(_utcnow())
         if self.federation is not None:
             self.federation.tick(_utcnow())
 
@@ -1530,6 +1555,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         reception = Reception(proxy, boot_id, u["rx_time_us"], u["rssi"], u["snr"], u["flags"])
         identified = self._identify(frame, h, now_ms)
         if identified is None:
+            if h.ftype == cs.T_JOIN:
+                self._heard_join(frame, reception)
             # No device of ours verified it: a neighbour's, perhaps (09 section 6.1).
             if self.federation is not None and not proxy.radio_mismatch:
                 self.federation.heard(
@@ -1703,6 +1730,50 @@ class NetworkServer(asyncio.DatagramProtocol):
             )
             return True
         return False
+
+    def _heard_join(self, frame: bytes, reception: Reception) -> None:
+        """A local JOIN no device verified: kept as a nearby entry by its hint (02
+        section 11.1). One whose hint is malformed was counted as foreign; no entry."""
+        hint = cs.join_hint_of(frame)
+        if hint is None:
+            return
+        now = _utcnow()
+        key = frame[2:14]
+        entry = self.nearby.get(key)
+        if entry is None:
+            if len(self.nearby) >= NEARBY_MAX:
+                oldest = min(self.nearby.values(), key=lambda e: e.last_heard)
+                del self.nearby[oldest.key]
+            self.nearby[key] = NearbyDevice(
+                key=key,
+                kind="nearby",
+                hint=hint,
+                dev_eui=None,
+                proxy=reception.proxy.subentry_id,
+                rssi=reception.rssi,
+                snr=reception.snr,
+                first_heard=now,
+                last_heard=now,
+                frame=frame,
+            )
+        else:
+            # Another proxy's copy keeps the better signal; a later repeat brings its own.
+            if reception.snr > entry.snr or now - entry.last_heard > _NEARBY_COPY:
+                entry.proxy = reception.proxy.subentry_id
+                entry.rssi, entry.snr = reception.rssi, reception.snr
+            entry.last_heard = now
+        async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+
+    def _expire_nearby(self, now: datetime) -> None:
+        gone = [k for k, e in self.nearby.items() if now - e.last_heard > NEARBY_EXPIRY]
+        for k in gone:
+            del self.nearby[k]
+        if gone:
+            async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+
+    def async_nearby(self) -> list[NearbyDevice]:
+        """The nearby entries, most recently heard first."""
+        return sorted(self.nearby.values(), key=lambda e: e.last_heard, reverse=True)
 
     def _bootstrap_allowed(self, now_ms: int) -> bool:
         """At most 50 bootstrap frames a minute are trial-decrypted (02 section 11.3)."""
