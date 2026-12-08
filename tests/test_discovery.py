@@ -7,6 +7,7 @@ from datetime import timedelta
 from types import MappingProxyType
 
 import connectsensors as cs
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
@@ -389,3 +390,125 @@ async def test_confirm_re_pair_stale(
     hass.config_entries.async_remove_subentry(loaded, "device1")
     await hass.async_block_till_done()
     assert server.async_confirm_re_pair(entry.key) == "gone"
+
+
+def notifications(hass: HomeAssistant) -> dict[str, persistent_notification.Notification]:
+    """This integration's nearby notifications, by ID."""
+    every = persistent_notification._async_get_or_create_notifications(hass)
+    return {k: v for k, v in every.items() if k.startswith("connect_sensors_nearby_")}
+
+
+async def test_notification_for_entry(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, other_sensor: SimSensor
+) -> None:
+    """A new entry raises a notification with its hint and a link to the integration;
+    a retransmission raises no second one."""
+    await proxy.connect()
+    frame = other_sensor.join(HINT)
+    proxy.uplink(frame)
+    await proxy.nothing()
+    proxy.uplink(frame)
+    await proxy.nothing()
+    [(nid, note)] = notifications(hass).items()
+    assert nid == f"connect_sensors_nearby_{frame[2:14].hex()}"
+    assert note["title"] == "New Connect Sensors device nearby"
+    assert "ESPHOME lora-door-rc52" in note["message"]  # . and - stay as they are
+    assert "(/config/integrations/integration/connect_sensors)" in note["message"]
+
+
+async def test_re_pair_notification(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """A re-pair entry's notification names the device."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    sensor.pairing.factory_reset()
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [note] = notifications(hass).values()
+    assert note["title"] == "Front door wants to pair again"
+
+
+async def test_notification_dismissed_on_expiry(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    other_sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """The notification goes with its entry, 2 minutes after the JOIN was last heard."""
+    await proxy.connect()
+    proxy.uplink(other_sensor.join(HINT))
+    await proxy.nothing()
+    assert len(notifications(hass)) == 1
+    await wall.advance(timedelta(minutes=2, seconds=1))
+    assert notifications(hass) == {}
+
+
+async def test_notification_dismissed_on_pairing(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """An expired device's JOIN raises a notification; once the user starts pairing
+    again, the JOIN's next repeat is identified and answered, and it goes."""
+    await proxy.connect()
+    server: NetworkServer = loaded.runtime_data
+    await wall.advance(timedelta(minutes=10, seconds=5))
+    proxy.hello()
+    await proxy.recv(cs.M_SERVER_STATUS)
+    frame = sensor.join(HINT)
+    proxy.uplink(frame)
+    await proxy.nothing()
+    assert len(notifications(hass)) == 1
+    assert server.async_start_pairing(server.devices[DEV_EUI])
+    await wall.advance(timedelta(seconds=30))
+    rx = proxy.uplink(frame)
+    await answer(proxy, rx)
+    await hass.async_block_till_done()
+    assert notifications(hass) == {}
+    assert server.nearby == {}
+
+
+async def test_notification_dismissed_on_confirm(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """Confirming a re-pair entry dismisses its notification."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    sensor.pairing.factory_reset()
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    assert server.async_confirm_re_pair(entry.key) == "started"
+    assert notifications(hass) == {}
+
+
+async def test_notifications_cleared_on_reload(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, other_sensor: SimSensor
+) -> None:
+    """Entries live in memory only: a reload leaves no notification behind."""
+    await proxy.connect()
+    proxy.uplink(other_sensor.join(HINT))
+    await proxy.nothing()
+    assert len(notifications(hass)) == 1
+    assert await hass.config_entries.async_reload(loaded.entry_id)
+    await hass.async_block_till_done()
+    assert notifications(hass) == {}
+
+
+async def test_hint_escaped(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, other_sensor: SimSensor
+) -> None:
+    """A hint built to inject markdown or HTML is shown literally: no live link, no
+    tag (Review Focus 3)."""
+    await proxy.connect()
+    proxy.uplink(other_sensor.join(b"ESPHOME [x](http://e) <img>"))
+    await proxy.nothing()
+    [note] = notifications(hass).values()
+    message = note["message"]
+    assert "[x](" not in message and "<img>" not in message
+    assert r"ESPHOME \[x\]\(http\:\/\/e\) \<img\>" in message

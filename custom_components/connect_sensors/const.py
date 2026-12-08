@@ -74,6 +74,8 @@ NEARBY_EXPIRY: Final = timedelta(minutes=2)
 NEARBY_MAX: Final = 10
 # Sent when a nearby entry is added, updated or removed.
 SIGNAL_NEARBY: Final = f"{DOMAIN}_nearby"
+# Where a nearby entry's notification sends the user.
+NEARBY_LINK: Final = f"/config/integrations/integration/{DOMAIN}"
 
 # Spec 02 section 8.2: counter reservation block size.
 RESERVE_BLOCK: Final = 64

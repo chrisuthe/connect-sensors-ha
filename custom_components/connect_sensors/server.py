@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 import connectsensors as cs
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, CoreState, Event, HomeAssistant, callback
@@ -28,6 +29,7 @@ from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -55,6 +57,7 @@ from .const import (
     EXCHANGED_TIMEOUT_S,
     LEAVE_EXPIRY_H,
     NEARBY_EXPIRY,
+    NEARBY_LINK,
     NEARBY_MAX,
     PAIRING_DEADLINE_S,
     PROXY_TIMEOUT_S,
@@ -134,6 +137,19 @@ def _unix() -> int:
 def _utcnow() -> datetime:
     """Wall-clock time, for last-seen times and supervision."""
     return dt_util.utcnow()
+
+
+def _markdown_literal(text: str) -> str:
+    """Text shown as itself in markdown: every character outside [A-Za-z0-9 .-] is
+    escaped, and one that is not printable is dropped."""
+    return "".join(
+        c if (c.isascii() and c.isalnum()) or c in " .-" else "\\" + c if c.isprintable() else ""
+        for c in text
+    )
+
+
+def _notification_id(key: bytes) -> str:
+    return f"{DOMAIN}_nearby_{key.hex()}"
 
 
 def _new_nonce() -> int:
@@ -714,6 +730,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         self.foreign_frames = 0
         # JOINs no device verified, by frame[2:14] (design pairing-discovery 5.3).
         self.nearby: dict[bytes, NearbyDevice] = {}
+        # This integration's translated notification text, loaded at start.
+        self._texts: dict[str, str] = {}
         # Bootstrap frames identified by trial decryption (02 section 11.3).
         self.trial_decryptions = 0
         self.options: dict[str, Any] = dict(entry.options)
@@ -723,6 +741,9 @@ class NetworkServer(asyncio.DatagramProtocol):
 
     async def async_start(self) -> None:
         """Load state and open the UDP endpoint. Raises OSError if the port is taken."""
+        self._texts = await async_get_translations(
+            self.hass, self.hass.config.language, "exceptions", {DOMAIN}
+        )
         self._root_counters = await self._root_store.async_load() or {}
         stored = await self._state_store.async_load() or {}
         self._proxy_ids = stored.get("proxies", {})
@@ -769,6 +790,9 @@ class NetworkServer(asyncio.DatagramProtocol):
     async def async_stop(self) -> None:
         """Close the endpoint and flush state (07 section 10: on clean shutdown)."""
         self._stopped = True
+        # Entries live in memory only, so their notifications go with them.
+        for key in list(self.nearby):
+            self._drop_nearby(key)
         for unsub in (self._unsub_tick, self._unsub_save, self._unsub_stop):
             if unsub:
                 unsub()
@@ -1129,7 +1153,7 @@ class NetworkServer(asyncio.DatagramProtocol):
         if device.state == STATE_PAIRED and (h is None or device.last_fcnt > h.fcnt):
             return "already_paired"
         self.async_start_pairing(device, re_pair_paired=True)
-        del self.nearby[key]
+        self._drop_nearby(key)
         async_dispatcher_send(self.hass, SIGNAL_NEARBY)
         return "started"
 
@@ -1601,6 +1625,10 @@ class NetworkServer(asyncio.DatagramProtocol):
                 )
             return
         device, keys, plaintext = identified
+        if h.ftype == cs.T_JOIN and frame[2:14] in self.nearby:
+            # Its device now takes it: the entry has done its job.
+            self._drop_nearby(frame[2:14])
+            async_dispatcher_send(self.hass, SIGNAL_NEARBY)
         got = device.uplinks.receive(frame, now_ms)
         block = self._tag_blocks.get(device.eui)
         if block is not None and block != _tag_block(device.last_fcnt):
@@ -1788,9 +1816,10 @@ class NetworkServer(asyncio.DatagramProtocol):
         if entry is None:
             if len(self.nearby) >= NEARBY_MAX:
                 oldest = min(self.nearby.values(), key=lambda e: e.last_heard)
-                del self.nearby[oldest.key]
+                self._drop_nearby(oldest.key)
             if known is not None:
                 _LOGGER.info("%s asks to be paired again", known.name)
+            self._notify_nearby(key, hint, known)
             self.nearby[key] = NearbyDevice(
                 key=key,
                 kind="nearby" if known is None else "re_pair",
@@ -1811,10 +1840,30 @@ class NetworkServer(asyncio.DatagramProtocol):
             entry.last_heard = now
         async_dispatcher_send(self.hass, SIGNAL_NEARBY)
 
+    def _notify_nearby(self, key: bytes, hint: bytes, known: Device | None) -> None:
+        """A notification for a new entry; the hint is the device's unverified claim,
+        shown literally (02 section 11.1)."""
+        shown = {"hint": _markdown_literal(hint.decode("ascii")), "link": NEARBY_LINK}
+        if known is None:
+            title, message = self._text("nearby_title"), self._text("nearby_message", shown)
+        else:
+            title = self._text("re_pair_title", {"name": known.name})
+            message = self._text("re_pair_message", shown | {"name": _markdown_literal(known.name)})
+        persistent_notification.async_create(self.hass, message, title, _notification_id(key))
+
+    def _text(self, key: str, placeholders: Mapping[str, str] | None = None) -> str:
+        text = self._texts.get(f"component.{DOMAIN}.exceptions.{key}.message", key)
+        return text.format(**placeholders) if placeholders else text
+
+    def _drop_nearby(self, key: bytes) -> None:
+        """Remove an entry and its notification. The caller tells listeners."""
+        if self.nearby.pop(key, None) is not None:
+            persistent_notification.async_dismiss(self.hass, _notification_id(key))
+
     def _expire_nearby(self, now: datetime) -> None:
         gone = [k for k, e in self.nearby.items() if now - e.last_heard > NEARBY_EXPIRY]
         for k in gone:
-            del self.nearby[k]
+            self._drop_nearby(k)
         if gone:
             async_dispatcher_send(self.hass, SIGNAL_NEARBY)
 

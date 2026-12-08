@@ -234,6 +234,18 @@
     },
     "already_paired": {
       "message": "{name} is already paired. To pair it again, remove it and add it with its pairing code."
+    },
+    "nearby_title": {
+      "message": "New Connect Sensors device nearby"
+    },
+    "nearby_message": {
+      "message": "A device reporting itself as **{hint}** is waiting to be paired. To add it, open [Connect Sensors]({link}), choose Add device, and paste its pairing code."
+    },
+    "re_pair_title": {
+      "message": "{name} wants to pair again"
+    },
+    "re_pair_message": {
+      "message": "{name} ({hint}) lost its pairing and asks to be paired again. It is not answered until you confirm: open [Connect Sensors]({link}) and choose Add device."
     }
   },
   "issues": {
