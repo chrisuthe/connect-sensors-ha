@@ -9,6 +9,7 @@ from types import MappingProxyType
 import connectsensors as cs
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -21,8 +22,8 @@ from custom_components.connect_sensors.const import (
 )
 from custom_components.connect_sensors.server import NetworkServer
 
-from .common import pair
-from .conftest import DEV_EUI, WallClock
+from .common import answer, full_state, pair
+from .conftest import DEV_EUI, Clock, WallClock, state_of
 from .sim import SimProxy, SimSensor
 
 HINT = b"ESPHOME lora-door-rc52"
@@ -301,3 +302,90 @@ async def test_known_join_rate_limited(
     assert frame[2:14] not in server.nearby
     assert all(e.kind == "nearby" for e in server.nearby.values())
     assert tried == []
+
+
+def entity_ids(hass: HomeAssistant, entry: MockConfigEntry) -> set[str]:
+    return {
+        e.entity_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    }
+
+
+async def test_confirm_re_pair_pairs_paired_device(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    clock: Clock,
+) -> None:
+    """A confirmed re-pair request: the sensor's next JOIN is answered, its first
+    session uplink pairs it, and it keeps its device and entities (design 5.3)."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    before = entity_ids(hass, loaded)
+    sensor.pairing.factory_reset()
+    frame = sensor.join(HINT)
+    proxy.uplink(frame)
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    assert server.async_confirm_re_pair(entry.key) == "started"
+    assert server.nearby == {}
+
+    clock.advance(30_000)  # the window's next retransmission
+    rx = proxy.uplink(frame)
+    assert sensor.key_exchange(await answer(proxy, rx)) == "accept"
+    rx = proxy.uplink(sensor.uplink(cs.T_HEARTBEAT_CONFIRMED, full_state(0), cs.UF_DL_ACK))
+    sensor.downlink(await answer(proxy, rx))
+    await hass.async_block_till_done()
+    assert sensor.pairing.state == "PAIRED"
+    assert state_of(hass, "sensor.front_door_pairing").state == "paired"
+    assert entity_ids(hass, loaded) == before
+
+
+async def test_unconfirmed_re_pair_not_answered(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    clock: Clock,
+) -> None:
+    """Without the user's confirmation a re-pair request's JOIN gets no downlink."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    sensor.pairing.factory_reset()
+    frame = sensor.join(HINT)
+    for _ in range(3):
+        proxy.uplink(frame)
+        await proxy.nothing()
+        clock.advance(30_000)
+
+
+async def test_confirm_re_pair_stale(
+    hass: HomeAssistant, loaded: MockConfigEntry, proxy: SimProxy, sensor: SimSensor
+) -> None:
+    """No such entry is "gone"; a device that went on under its pairing after asking
+    is "already_paired"; a device removed meanwhile is "gone"."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    assert server.async_confirm_re_pair(b"\x00" * 12) == "gone"
+
+    session, fcnt = sensor.pairing.k_session, sensor.fcnt
+    assert session is not None
+    proxy.uplink(sensor.join(HINT))  # a JOIN, then the old pairing carries on
+    await proxy.nothing()
+    [entry] = server.async_nearby()
+    sensor.restore(session, sensor.fcnt)
+    rx = proxy.uplink(sensor.uplink(cs.T_HEARTBEAT_CONFIRMED, full_state(0)))
+    sensor.downlink(await answer(proxy, rx))
+    assert sensor.fcnt > fcnt
+    assert server.async_confirm_re_pair(entry.key) == "already_paired"
+    assert server.devices[DEV_EUI].pairing_deadline is None
+
+    sensor.pairing.factory_reset()
+    proxy.uplink(sensor.join(HINT))
+    await proxy.nothing()
+    [entry] = [e for e in server.async_nearby() if e.key != entry.key]
+    hass.config_entries.async_remove_subentry(loaded, "device1")
+    await hass.async_block_till_done()
+    assert server.async_confirm_re_pair(entry.key) == "gone"

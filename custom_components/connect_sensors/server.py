@@ -494,9 +494,12 @@ class Device:
 
     def pairing_open(self, now: datetime) -> bool:
         """A JOIN may be answered. The deadline ends SCANNED only: an exchange in
-        progress still answers JOINs until it times out (04 section 4.2)."""
+        progress still answers JOINs until it times out (04 section 4.2). A paired
+        device takes a JOIN only while a confirmed re-pair's deadline runs."""
         if self.state == STATE_EXCHANGED:
             return True
+        if self.state == STATE_PAIRED:
+            return self.pairing_deadline is not None and now < self.pairing_deadline
         return (
             self.state == STATE_SCANNED
             and not self.expired
@@ -694,7 +697,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         # Confirmed transmissions none of our proxies could answer, with their answer:
         # a neighbour's copy may still arrive in time for RX2 (07 section 4.4).
         self._unanswered: dict[bytes, tuple[Transmission, bytes]] = {}
-        self._identified: dict[bytes, tuple[Device, int]] = {}
+        # frame -> (device, when, a JOIN): first copy, or a JOIN's latest
+        self._identified: dict[bytes, tuple[Device, int, bool]] = {}
         self._bootstrap: deque[int] = deque()
         self._tasks: set[asyncio.Task[None]] = set()
         self._unsub_tick: CALLBACK_TYPE | None = None
@@ -1028,8 +1032,10 @@ class NetworkServer(asyncio.DatagramProtocol):
                 self._save_soon()  # a state change (07 section 10)
                 changed = True
             if (
-                device.state == STATE_SCANNED
-                and not device.expired
+                (
+                    device.state == STATE_PAIRED
+                    or (device.state == STATE_SCANNED and not device.expired)
+                )
                 and device.pairing_deadline is not None
                 and now >= device.pairing_deadline
             ):
@@ -1083,17 +1089,22 @@ class NetworkServer(asyncio.DatagramProtocol):
     def _pairing_expired(self, device: Device) -> None:
         """10 minutes in SCANNED (04 section 4.2). The device is kept, but its root key
         is no longer tried and its pending exchange is discarded; the root counter stays
-        (02 section 8.4)."""
+        (02 section 8.4). A paired device's re-pair window just closes: it stays paired."""
+        if device.state == STATE_PAIRED:
+            device.pairing_deadline = None
+            _LOGGER.info("%s: not paired again in time; it keeps its pairing", device.name)
+            return
         device.expired = True
         device.join.pending = None
         self._clear_stall(device)
         _LOGGER.info("%s: pairing expired; use Start pairing to try again", device.name)
 
     @callback
-    def async_start_pairing(self, device: Device) -> bool:
-        """Give the user another 10 minutes to press the device's button. False if the
-        device is paired: re-pairing it is a new pairing code (04 section 4.4)."""
-        if device.state == STATE_PAIRED:
+    def async_start_pairing(self, device: Device, *, re_pair_paired: bool = False) -> bool:
+        """Give the user another 10 minutes to press the device's button. A paired
+        device only with re_pair_paired, the user's confirmation (04 section 4.4 step
+        1): it stays paired on its old session until a new JOIN starts an exchange."""
+        if device.state == STATE_PAIRED and not re_pair_paired:
             return False
         device.pairing_deadline = _utcnow() + PAIRING_DEADLINE
         device.expired = False
@@ -1101,6 +1112,26 @@ class NetworkServer(asyncio.DatagramProtocol):
         self._save_soon()
         async_dispatcher_send(self.hass, signal_device_update(device.eui))
         return True
+
+    @callback
+    def async_confirm_re_pair(self, key: bytes) -> str:
+        """The user confirmed a re-pair entry: its device's pairing opens with the keys
+        already held (design 5.3), and the entry goes. "gone" if the entry or its
+        device is no longer there; "already_paired" if the device went on under its
+        pairing after asking (an uplink past the JOIN)."""
+        entry = self.nearby.get(key)
+        if entry is None or entry.kind != "re_pair" or entry.dev_eui is None:
+            return "gone"
+        device = self.devices.get(entry.dev_eui)
+        if device is None:
+            return "gone"
+        h = cs.parse_header(entry.frame)
+        if device.state == STATE_PAIRED and (h is None or device.last_fcnt > h.fcnt):
+            return "already_paired"
+        self.async_start_pairing(device, re_pair_paired=True)
+        del self.nearby[key]
+        async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+        return "started"
 
     @callback
     def _device_issues(self, device: Device, now: datetime) -> None:
@@ -1670,11 +1701,17 @@ class NetworkServer(asyncio.DatagramProtocol):
         that is not local (a federated one) is identified by lookup only (4.4). A local
         JOIN that no device takes is kept as a nearby entry, or as a known device's
         request to pair again."""
+        # A JOIN repeats through a join window: remembered from its latest copy, as the
+        # collector remembers it (07 section 4.3).
         self._identified = {
-            f: v for f, v in self._identified.items() if now_ms - v[1] < cs.FRAME_MEMORY_MS
+            f: v
+            for f, v in self._identified.items()
+            if now_ms - v[1] < (cs.JOIN_MEMORY_MS if v[2] else cs.FRAME_MEMORY_MS)
         }
         known = self._identified.get(frame)
         if known is not None and (opened := self._try(known[0], frame, h.ftype)) is not None:
+            if known[2]:
+                self._identified[frame] = (known[0], now_ms, True)
             return opened
         if not local and h.ftype == cs.T_JOIN:
             return None  # pairing is never federated (09 section 8)
@@ -1691,7 +1728,7 @@ class NetworkServer(asyncio.DatagramProtocol):
                 continue
             tried.append(device)
             if (opened := self._try(device, frame, h.ftype)) is not None:
-                self._identified[frame] = (device, now_ms)
+                self._identified[frame] = (device, now_ms, h.ftype == cs.T_JOIN)
                 return opened
         # A bootstrap frame that missed the table, or whose candidates all failed the
         # MIC, is tried against every device (02 section 11.3).
@@ -1704,7 +1741,7 @@ class NetworkServer(asyncio.DatagramProtocol):
                 if (opened := self._try(device, frame, h.ftype)) is not None:
                     self.trial_decryptions += 1
                     _LOGGER.debug("%s: frame %s found by trial decryption", device.name, h.fcnt)
-                    self._identified[frame] = (device, now_ms)
+                    self._identified[frame] = (device, now_ms, h.ftype == cs.T_JOIN)
                     return opened
             if h.ftype == cs.T_JOIN and reception is not None:
                 if (device := self._known_join(frame)) is not None:
