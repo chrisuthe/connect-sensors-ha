@@ -9,7 +9,9 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "connectsensors==0.4.3",
+    # Until connectsensors 0.5.0 is on PyPI: the ConnectSensors checkout beside this
+    # one. Before the PR, put back "connectsensors==0.5.0".
+    "connectsensors @ file:///${PROJECT_ROOT}/../ConnectSensors",
     # The reference mailbox server (spec 09), run by the federation tests.
     "cs-mailbox @ git+https://github.com/chrisuthe/ConnectSensors@7e323ed0838c1b6fe473a57d8bda1c7a02b15254#subdirectory=mailbox",
     "mypy==2.4.1",
