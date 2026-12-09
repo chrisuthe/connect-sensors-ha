@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14.2"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -867,7 +867,7 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "connectsensors", directory = "../ConnectSensors" },
+    { name = "connectsensors", specifier = "==0.5.0" },
     { name = "cs-mailbox", git = "https://github.com/chrisuthe/ConnectSensors?subdirectory=mailbox&rev=7e323ed0838c1b6fe473a57d8bda1c7a02b15254" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest-homeassistant-custom-component", specifier = "==0.13.375" },
@@ -876,13 +876,15 @@ dev = [
 
 [[package]]
 name = "connectsensors"
-source = { directory = "../ConnectSensors" }
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-
-[package.metadata]
-requires-dist = [{ name = "cryptography" }]
+sdist = { url = "https://files.pythonhosted.org/packages/43/d4/20566aec8b0b5424ce3fba7d9d4f12af8a3f795317f79c9e49fb0e49a6a4/connectsensors-0.5.0.tar.gz", hash = "sha256:802760393787536b0621dd46f0351da5a9da1130b40a3daf70fc8731115ec564", size = 46482, upload-time = "2026-12-09T00:52:43.479Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/d7/977f079e9044e8d451b73547ad3d57eb28626ddb47764300736eba609baf/connectsensors-0.5.0-py3-none-any.whl", hash = "sha256:0e1a384d92eb8a91a9673d59eb612e8fc0cc510172cd6d021f62a110b176b4db", size = 47870, upload-time = "2026-12-09T00:52:42.332Z" },
+]
 
 [[package]]
 name = "coverage"
