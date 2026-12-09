@@ -41,6 +41,7 @@ BINARY_KINDS: dict[str, BinaryKind] = {
     "tamper": BinaryKind(device_class=BinarySensorDeviceClass.TAMPER, diagnostic=True),
     "vibration": BinaryKind(device_class=BinarySensorDeviceClass.VIBRATION),
     "binary": BinaryKind(device_class=None),
+    "charging": BinaryKind(device_class=BinarySensorDeviceClass.BATTERY_CHARGING, diagnostic=True),
 }
 
 # Binary kinds send 0xFF when the value is unknown (03 section 4.1).

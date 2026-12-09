@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 import connectsensors as cs
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, CoreState, Event, HomeAssistant, callback
@@ -28,6 +29,7 @@ from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -54,6 +56,9 @@ from .const import (
     EVENT_READING,
     EXCHANGED_TIMEOUT_S,
     LEAVE_EXPIRY_H,
+    NEARBY_EXPIRY,
+    NEARBY_LINK,
+    NEARBY_MAX,
     PAIRING_DEADLINE_S,
     PROXY_TIMEOUT_S,
     REGIONS,
@@ -64,6 +69,7 @@ from .const import (
     RX1_OFFSET_US,
     RX2_OFFSET_US,
     SAVE_DELAY_S,
+    SIGNAL_NEARBY,
     SINGLE_PATH_REPAIR_H,
     SINGLE_PATH_WINDOW_H,
     SKEW_MARGIN_S,
@@ -98,6 +104,8 @@ STATE_STORAGE_VERSION = 2
 
 CONFIRMED_TYPES = frozenset({cs.T_DATA_CONFIRMED, cs.T_HEARTBEAT_CONFIRMED, cs.T_JOIN, cs.T_SYNC})
 TICK = timedelta(seconds=5)
+# Copies of one JOIN from several proxies arrive within this; its repeats are 4 s apart.
+_NEARBY_COPY = timedelta(seconds=2)
 AGE_CAP_MS = 1500
 TX_HISTORY = 20
 HOUR_MS = 3_600_000
@@ -129,6 +137,19 @@ def _unix() -> int:
 def _utcnow() -> datetime:
     """Wall-clock time, for last-seen times and supervision."""
     return dt_util.utcnow()
+
+
+def _markdown_literal(text: str) -> str:
+    """Text shown as itself in markdown: every character outside [A-Za-z0-9 .-] is
+    escaped, and one that is not printable is dropped."""
+    return "".join(
+        c if (c.isascii() and c.isalnum()) or c in " .-" else "\\" + c if c.isprintable() else ""
+        for c in text
+    )
+
+
+def _notification_id(key: bytes) -> str:
+    return f"{DOMAIN}_nearby_{key.hex()}"
 
 
 def _new_nonce() -> int:
@@ -205,6 +226,23 @@ class Reception:
     rssi: float
     snr: float
     flags: int
+
+
+@dataclass(slots=True)
+class NearbyDevice:
+    """A JOIN heard by our proxies that no device of ours verified, kept so the user
+    can add it (design pairing-discovery 5.3). The hint is unverified display text."""
+
+    key: bytes  # tag and fcnt, frame[2:14]: one per JOIN
+    kind: str  # "nearby", or "re_pair" for a device whose keys we hold
+    hint: bytes
+    dev_eui: str | None  # re_pair only
+    proxy: str  # subentry_id of the proxy with the best copy
+    rssi: float
+    snr: float
+    first_heard: datetime
+    last_heard: datetime
+    frame: bytes
 
 
 @dataclass(slots=True)
@@ -362,7 +400,6 @@ class Device:
         self.pairing_deadline: datetime | None = _utcnow() + PAIRING_DEADLINE
         self.expired = False
         # A JOIN from an expired device is recognized and logged once per expiry.
-        self.expired_join_logged = False
         # The last clock skew found (07 section 4, step 7): epochs off, and when.
         self.clock_skew: dict[str, Any] | None = None
         # When a clock correction last went out (07 section 5, limited per device).
@@ -473,9 +510,12 @@ class Device:
 
     def pairing_open(self, now: datetime) -> bool:
         """A JOIN may be answered. The deadline ends SCANNED only: an exchange in
-        progress still answers JOINs until it times out (04 section 4.2)."""
+        progress still answers JOINs until it times out (04 section 4.2). A paired
+        device takes a JOIN only while a confirmed re-pair's deadline runs."""
         if self.state == STATE_EXCHANGED:
             return True
+        if self.state == STATE_PAIRED:
+            return self.pairing_deadline is not None and now < self.pairing_deadline
         return (
             self.state == STATE_SCANNED
             and not self.expired
@@ -673,7 +713,8 @@ class NetworkServer(asyncio.DatagramProtocol):
         # Confirmed transmissions none of our proxies could answer, with their answer:
         # a neighbour's copy may still arrive in time for RX2 (07 section 4.4).
         self._unanswered: dict[bytes, tuple[Transmission, bytes]] = {}
-        self._identified: dict[bytes, tuple[Device, int]] = {}
+        # frame -> (device, when, a JOIN): first copy, or a JOIN's latest
+        self._identified: dict[bytes, tuple[Device, int, bool]] = {}
         self._bootstrap: deque[int] = deque()
         self._tasks: set[asyncio.Task[None]] = set()
         self._unsub_tick: CALLBACK_TYPE | None = None
@@ -687,6 +728,10 @@ class NetworkServer(asyncio.DatagramProtocol):
         self._started = _utcnow()
         self._started_ms = _now_ms()
         self.foreign_frames = 0
+        # JOINs no device verified, by frame[2:14] (design pairing-discovery 5.3).
+        self.nearby: dict[bytes, NearbyDevice] = {}
+        # This integration's translated notification text, loaded at start.
+        self._texts: dict[str, str] = {}
         # Bootstrap frames identified by trial decryption (02 section 11.3).
         self.trial_decryptions = 0
         self.options: dict[str, Any] = dict(entry.options)
@@ -696,6 +741,9 @@ class NetworkServer(asyncio.DatagramProtocol):
 
     async def async_start(self) -> None:
         """Load state and open the UDP endpoint. Raises OSError if the port is taken."""
+        self._texts = await async_get_translations(
+            self.hass, self.hass.config.language, "exceptions", {DOMAIN}
+        )
         self._root_counters = await self._root_store.async_load() or {}
         stored = await self._state_store.async_load() or {}
         self._proxy_ids = stored.get("proxies", {})
@@ -742,6 +790,9 @@ class NetworkServer(asyncio.DatagramProtocol):
     async def async_stop(self) -> None:
         """Close the endpoint and flush state (07 section 10: on clean shutdown)."""
         self._stopped = True
+        # Entries live in memory only, so their notifications go with them.
+        for key in list(self.nearby):
+            self._drop_nearby(key)
         for unsub in (self._unsub_tick, self._unsub_save, self._unsub_stop):
             if unsub:
                 unsub()
@@ -830,6 +881,9 @@ class NetworkServer(asyncio.DatagramProtocol):
                 if left is not None:
                     self._identified.clear()
                     self._rebuild_tags()
+                    # It may have been reset since: its code, entered again, is the
+                    # user's confirmation to pair it again (04 section 4.4 step 1).
+                    self.async_start_pairing(device, re_pair_paired=True)
                 if not initial:
                     async_dispatcher_send(
                         self.hass, signal_device_added(self.entry.entry_id), device
@@ -983,6 +1037,7 @@ class NetworkServer(asyncio.DatagramProtocol):
         for proxy in self.proxies.values():
             async_dispatcher_send(self.hass, signal_proxy_update(proxy.subentry_id))
         self._supervise(_utcnow())
+        self._expire_nearby(_utcnow())
         if self.federation is not None:
             self.federation.tick(_utcnow())
 
@@ -1004,8 +1059,10 @@ class NetworkServer(asyncio.DatagramProtocol):
                 self._save_soon()  # a state change (07 section 10)
                 changed = True
             if (
-                device.state == STATE_SCANNED
-                and not device.expired
+                (
+                    device.state == STATE_PAIRED
+                    or (device.state == STATE_SCANNED and not device.expired)
+                )
                 and device.pairing_deadline is not None
                 and now >= device.pairing_deadline
             ):
@@ -1059,25 +1116,49 @@ class NetworkServer(asyncio.DatagramProtocol):
     def _pairing_expired(self, device: Device) -> None:
         """10 minutes in SCANNED (04 section 4.2). The device is kept, but its root key
         is no longer tried and its pending exchange is discarded; the root counter stays
-        (02 section 8.4)."""
+        (02 section 8.4). A paired device's re-pair window just closes: it stays paired."""
+        if device.state == STATE_PAIRED:
+            device.pairing_deadline = None
+            _LOGGER.info("%s: not paired again in time; it keeps its pairing", device.name)
+            return
         device.expired = True
         device.join.pending = None
         self._clear_stall(device)
         _LOGGER.info("%s: pairing expired; use Start pairing to try again", device.name)
 
     @callback
-    def async_start_pairing(self, device: Device) -> bool:
-        """Give the user another 10 minutes to press the device's button. False if the
-        device is paired: re-pairing it is a new pairing code (04 section 4.4)."""
-        if device.state == STATE_PAIRED:
+    def async_start_pairing(self, device: Device, *, re_pair_paired: bool = False) -> bool:
+        """Give the user another 10 minutes to press the device's button. A paired
+        device only with re_pair_paired, the user's confirmation (04 section 4.4 step
+        1): it stays paired on its old session until a new JOIN starts an exchange."""
+        if device.state == STATE_PAIRED and not re_pair_paired:
             return False
         device.pairing_deadline = _utcnow() + PAIRING_DEADLINE
         device.expired = False
-        device.expired_join_logged = False
         _LOGGER.info("%s: pairing started; press its button within 10 minutes", device.name)
         self._save_soon()
         async_dispatcher_send(self.hass, signal_device_update(device.eui))
         return True
+
+    @callback
+    def async_confirm_re_pair(self, key: bytes) -> str:
+        """The user confirmed a re-pair entry: its device's pairing opens with the keys
+        already held (design 5.3), and the entry goes. "gone" if the entry or its
+        device is no longer there; "already_paired" if the device went on under its
+        pairing after asking (an uplink past the JOIN)."""
+        entry = self.nearby.get(key)
+        if entry is None or entry.kind != "re_pair" or entry.dev_eui is None:
+            return "gone"
+        device = self.devices.get(entry.dev_eui)
+        if device is None:
+            return "gone"
+        h = cs.parse_header(entry.frame)
+        if device.state == STATE_PAIRED and (h is None or device.last_fcnt > h.fcnt):
+            return "already_paired"
+        self.async_start_pairing(device, re_pair_paired=True)
+        self._drop_nearby(key)
+        async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+        return "started"
 
     @callback
     def _device_issues(self, device: Device, now: datetime) -> None:
@@ -1528,7 +1609,7 @@ class NetworkServer(asyncio.DatagramProtocol):
             return
         proxy.uplinks += 1
         reception = Reception(proxy, boot_id, u["rx_time_us"], u["rssi"], u["snr"], u["flags"])
-        identified = self._identify(frame, h, now_ms)
+        identified = self._identify(frame, h, now_ms, reception=reception)
         if identified is None:
             # No device of ours verified it: a neighbour's, perhaps (09 section 6.1).
             if self.federation is not None and not proxy.radio_mismatch:
@@ -1547,6 +1628,10 @@ class NetworkServer(asyncio.DatagramProtocol):
                 )
             return
         device, keys, plaintext = identified
+        if h.ftype == cs.T_JOIN and frame[2:14] in self.nearby:
+            # Its device now takes it: the entry has done its job.
+            self._drop_nearby(frame[2:14])
+            async_dispatcher_send(self.hass, SIGNAL_NEARBY)
         got = device.uplinks.receive(frame, now_ms)
         block = self._tag_blocks.get(device.eui)
         if block is not None and block != _tag_block(device.last_fcnt):
@@ -1636,15 +1721,28 @@ class NetworkServer(asyncio.DatagramProtocol):
             self._unanswered.pop(tx.frame, None)
 
     def _identify(
-        self, frame: bytes, h: cs.ParsedHeader, now_ms: int, local: bool = True
+        self,
+        frame: bytes,
+        h: cs.ParsedHeader,
+        now_ms: int,
+        local: bool = True,
+        reception: Reception | None = None,
     ) -> tuple[Device, cs.DeviceKeys, bytes] | None:
         """07 section 4, step 4. Copies reuse the first copy's identification. A frame
-        that is not local (a federated one) is identified by lookup only (4.4)."""
+        that is not local (a federated one) is identified by lookup only (4.4). A local
+        JOIN that no device takes is kept as a nearby entry, or as a known device's
+        request to pair again."""
+        # A JOIN repeats through a join window: remembered from its latest copy, as the
+        # collector remembers it (07 section 4.3).
         self._identified = {
-            f: v for f, v in self._identified.items() if now_ms - v[1] < cs.FRAME_MEMORY_MS
+            f: v
+            for f, v in self._identified.items()
+            if now_ms - v[1] < (cs.JOIN_MEMORY_MS if v[2] else cs.FRAME_MEMORY_MS)
         }
         known = self._identified.get(frame)
         if known is not None and (opened := self._try(known[0], frame, h.ftype)) is not None:
+            if known[2]:
+                self._identified[frame] = (known[0], now_ms, True)
             return opened
         if not local and h.ftype == cs.T_JOIN:
             return None  # pairing is never federated (09 section 8)
@@ -1661,7 +1759,7 @@ class NetworkServer(asyncio.DatagramProtocol):
                 continue
             tried.append(device)
             if (opened := self._try(device, frame, h.ftype)) is not None:
-                self._identified[frame] = (device, now_ms)
+                self._identified[frame] = (device, now_ms, h.ftype == cs.T_JOIN)
                 return opened
         # A bootstrap frame that missed the table, or whose candidates all failed the
         # MIC, is tried against every device (02 section 11.3).
@@ -1674,35 +1772,131 @@ class NetworkServer(asyncio.DatagramProtocol):
                 if (opened := self._try(device, frame, h.ftype)) is not None:
                     self.trial_decryptions += 1
                     _LOGGER.debug("%s: frame %s found by trial decryption", device.name, h.fcnt)
-                    self._identified[frame] = (device, now_ms)
+                    self._identified[frame] = (device, now_ms, h.ftype == cs.T_JOIN)
                     return opened
-            if h.ftype == cs.T_JOIN and self._expired_join(frame):
-                return None
+            if h.ftype == cs.T_JOIN and reception is not None:
+                if (device := self._known_join(frame)) is not None:
+                    # Counters never repeat, even across a factory reset (08 section
+                    # 9): an older JOIN is a replay, ignored.
+                    if h.fcnt > device.last_fcnt:
+                        self._heard_join(frame, reception, device)
+                    return None
+                self._heard_join(frame, reception)
         self.foreign_frames += 1
         return None
 
-    def _expired_join(self, frame: bytes) -> bool:
-        """A JOIN from a device whose pairing expired: logged, then ignored. Each expiry
-        tries the root key until it is seen once, so the user learns why nothing
-        happens; after that the key is not tried at all."""
+    def _known_join(self, frame: bytes) -> Device | None:
+        """The device whose root keys verify a JOIN that no open pairing took: one that
+        is paired, being removed, or whose pairing expired or needs a re-pair."""
         now = _utcnow()
-        for device in self.devices.values():
-            if device.state == STATE_PAIRED or device.pairing_open(now):
+        for eui, device in self._all_devices():
+            if device.pairing_open(now):
                 continue
-            if device.expired_join_logged:
+            if not (
+                device.state == STATE_PAIRED
+                or eui in self.leaving
+                or device.expired
+                or device.re_pair
+            ):
                 continue
             try:
                 cs.open_frame(device.root_keys, frame)
             except Exception:  # InvalidTag or ValueError: not this device
                 continue
-            device.expired_join_logged = True
-            _LOGGER.warning(
-                "%s: button pressed after its pairing expired; ignored. Use its Start "
-                "pairing button, then press the device's button again",
-                device.name,
+            return device
+        return None
+
+    def _heard_join(self, frame: bytes, reception: Reception, known: Device | None = None) -> None:
+        """A local JOIN kept as an entry by its hint (02 section 11.1): a nearby sensor,
+        or a known device asking to pair again. One whose hint is malformed was counted
+        as foreign; no entry."""
+        hint = cs.join_hint_of(frame)
+        if hint is None:
+            return
+        now = _utcnow()
+        key = frame[2:14]
+        entry = self.nearby.get(key)
+        if entry is None:
+            if len(self.nearby) >= NEARBY_MAX:
+                oldest = min(self.nearby.values(), key=lambda e: e.last_heard)
+                self._drop_nearby(oldest.key)
+            if known is not None:
+                _LOGGER.info("%s asks to be paired again", known.name)
+            self._notify_nearby(key, hint, known)
+            self.nearby[key] = NearbyDevice(
+                key=key,
+                kind="nearby" if known is None else "re_pair",
+                hint=hint,
+                dev_eui=None if known is None else known.eui,
+                proxy=reception.proxy.subentry_id,
+                rssi=reception.rssi,
+                snr=reception.snr,
+                first_heard=now,
+                last_heard=now,
+                frame=frame,
             )
-            return True
-        return False
+        else:
+            # Another proxy's copy keeps the better signal; a later repeat brings its own.
+            if reception.snr > entry.snr or now - entry.last_heard > _NEARBY_COPY:
+                entry.proxy = reception.proxy.subentry_id
+                entry.rssi, entry.snr = reception.rssi, reception.snr
+            entry.last_heard = now
+        async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+
+    def _notify_nearby(self, key: bytes, hint: bytes, known: Device | None) -> None:
+        """A notification for a new entry; the hint is the device's unverified claim,
+        shown literally (02 section 11.1)."""
+        shown = {"hint": _markdown_literal(hint.decode("ascii")), "link": NEARBY_LINK}
+        if known is None:
+            title, message = self.text("nearby_title"), self.text("nearby_message", shown)
+        else:
+            # A device whose code was entered but never paired asks to pair, not again.
+            again = known.state == STATE_PAIRED or known.eui in self.leaving
+            title = self.text("re_pair_title" if again else "pair_title", {"name": known.name})
+            message = self.text(
+                "re_pair_message" if again else "pair_message",
+                shown | {"name": _markdown_literal(known.name)},
+            )
+        persistent_notification.async_create(self.hass, message, title, _notification_id(key))
+
+    def text(self, key: str, placeholders: Mapping[str, str] | None = None) -> str:
+        """Translated text kept under strings.json's exceptions, in HA's language."""
+        text = self._texts.get(f"component.{DOMAIN}.exceptions.{key}.message", key)
+        return text.format(**placeholders) if placeholders else text
+
+    @callback
+    def match_nearby(self, code: Mapping[str, str], picked: bytes | None) -> str:
+        """Whether a pairing code's root keys verify a held nearby JOIN (design 5.3):
+        "matches"; "other_device" if the picked entry is still held and none matches;
+        else "waiting". Nothing is built from the frame: the sensor's next JOIN pairs."""
+        keys = cs.keys_from(bytes.fromhex(code["k_root"]), bytes.fromhex(code["dev_eui"]))
+        for entry in self.nearby.values():
+            if entry.kind == "re_pair" and entry.dev_eui == code["dev_eui"]:
+                return "matches"  # verified under these keys when it was heard
+            if entry.kind != "nearby":
+                continue
+            try:
+                cs.open_frame(keys, entry.frame)
+            except Exception:  # InvalidTag or ValueError: not this device
+                continue
+            return "matches"
+        return "other_device" if picked is not None and picked in self.nearby else "waiting"
+
+    def _drop_nearby(self, key: bytes) -> None:
+        """Remove an entry and its notification. The caller tells listeners."""
+        if self.nearby.pop(key, None) is not None:
+            persistent_notification.async_dismiss(self.hass, _notification_id(key))
+
+    def _expire_nearby(self, now: datetime) -> None:
+        gone = [k for k, e in self.nearby.items() if now - e.last_heard > NEARBY_EXPIRY]
+        for k in gone:
+            self._drop_nearby(k)
+        if gone:
+            async_dispatcher_send(self.hass, SIGNAL_NEARBY)
+
+    def async_nearby(self) -> list[NearbyDevice]:
+        """The nearby entries, most recently heard first."""
+        return sorted(self.nearby.values(), key=lambda e: e.last_heard, reverse=True)
 
     def _bootstrap_allowed(self, now_ms: int) -> bool:
         """At most 50 bootstrap frames a minute are trial-decrypted (02 section 11.3)."""

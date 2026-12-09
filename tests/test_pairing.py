@@ -11,15 +11,15 @@ from homeassistant.exceptions import ServiceValidationError
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.connect_sensors.const import STATE_PAIRED
 from custom_components.connect_sensors.server import NetworkServer
 
 from .common import answer, full_state, pair, uplink_answered
-from .conftest import DEV_EUI, WallClock, state_of
+from .conftest import DEV_EUI, Clock, WallClock, state_of
 from .sim import SimProxy, SimSensor
 
 PAIRING = "sensor.front_door_pairing"
 START_PAIRING = "button.front_door_start_pairing"
-IGNORED = "button pressed after its pairing expired; ignored"
 
 
 async def reconnect(proxy: SimProxy) -> None:
@@ -130,10 +130,9 @@ async def test_pairing_expires(
     proxy: SimProxy,
     sensor: SimSensor,
     wall: WallClock,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """10 minutes after the code was entered the pairing expires (04 section 4.2): its
-    root key is no longer tried, and a JOIN is ignored and logged once."""
+    """10 minutes after the code was entered the pairing expires (04 section 4.2): a
+    JOIN is no longer answered; it asks to be paired again."""
     await proxy.connect()
     server: NetworkServer = loaded.runtime_data
     device = server.devices[DEV_EUI]
@@ -150,12 +149,9 @@ async def test_pairing_expires(
     foreign = server.foreign_frames
     proxy.uplink(sensor.join())
     await proxy.nothing()
-    assert caplog.text.count(IGNORED) == 1
-    # Once seen, the root key is not tried at all: the next JOIN is foreign.
-    proxy.uplink(sensor.join())
-    await proxy.nothing()
-    assert caplog.text.count(IGNORED) == 1
-    assert server.foreign_frames == foreign + 1
+    [entry] = server.async_nearby()
+    assert entry.kind == "re_pair" and entry.dev_eui == DEV_EUI
+    assert server.foreign_frames == foreign
     assert server.trial_decryptions == 0
     assert state_of(hass, PAIRING).state == "expired"
 
@@ -216,8 +212,10 @@ async def test_start_pairing_rearms(
     assert state_of(hass, PAIRING).state == "paired"
     assert state_of(hass, PAIRING).attributes["deadline"] is None
 
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises(ServiceValidationError) as err:
         await start_pairing(hass)
+    # The way to pair it again is its code in Add device, then a confirmation.
+    assert "Add device" in str(err.value)
     assert state_of(hass, PAIRING).state == "paired"
 
 
@@ -266,3 +264,96 @@ async def test_exchange_in_progress_outlives_the_deadline(
     await reconnect(proxy)
     await pair(hass, proxy, sensor)
     assert state_of(hass, PAIRING).state == "paired"
+
+
+async def test_old_session_until_new_join(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+) -> None:
+    """A re-pair confirmed for a paired device opens its pairing but keeps the old
+    session: until a new JOIN, its uplinks are accepted as before (04 section 4.4)."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    device = server.devices[DEV_EUI]
+    assert not server.async_start_pairing(device)
+    assert server.async_start_pairing(device, re_pair_paired=True)
+    assert device.state == STATE_PAIRED
+    assert device.pairing_deadline is not None
+    await uplink_answered(hass, proxy, sensor, cs.T_HEARTBEAT_CONFIRMED)
+    assert state_of(hass, PAIRING).state == "paired"
+
+
+async def test_re_pair_window_closes(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    wall: WallClock,
+) -> None:
+    """A paired device's re-pair window closes after 10 minutes: it stays paired, not
+    expired, and its JOIN is no longer answered."""
+    await proxy.connect()
+    await pair(hass, proxy, sensor)
+    server: NetworkServer = loaded.runtime_data
+    device = server.devices[DEV_EUI]
+    assert server.async_start_pairing(device, re_pair_paired=True)
+    assert device.pairing_open(wall())
+    await wall.advance(timedelta(minutes=10, seconds=5))
+    assert device.pairing_deadline is None
+    assert not device.expired
+    assert not device.pairing_open(wall())
+    assert state_of(hass, PAIRING).state == "paired"
+
+
+async def test_join_answered_after_90_s(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    clock: Clock,
+) -> None:
+    """The code is entered first; the sensor misses the KEY_EXCHANGE and repeats its
+    JOIN every 30 s through its window. Each is answered with the same bytes, found
+    without trying keys again (07 section 4.3), and the last one pairs it."""
+    await proxy.connect()
+    server: NetworkServer = loaded.runtime_data
+    join = sensor.join()
+    rx = proxy.uplink(join)
+    first = await answer(proxy, rx)  # lost on the air
+    for _ in range(3):
+        clock.advance(30_000)
+        rx = proxy.uplink(join)
+        assert await answer(proxy, rx) == first
+    assert server.trial_decryptions == 1
+    assert sensor.key_exchange(first) == "accept"
+    rx = proxy.uplink(sensor.uplink(cs.T_HEARTBEAT_CONFIRMED, full_state(0), cs.UF_DL_ACK))
+    sensor.downlink(await answer(proxy, rx))
+    await hass.async_block_till_done()
+    assert state_of(hass, PAIRING).state == "paired"
+
+
+async def test_stall_keeps_answering(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    proxy: SimProxy,
+    sensor: SimSensor,
+    clock: Clock,
+) -> None:
+    """Three SENT retransmissions raise the stall; the server keeps answering after
+    that, so a sensor moved closer can still finish (07 section 5.1)."""
+    await proxy.connect()
+    join = sensor.join()
+    rx = proxy.uplink(join)
+    first = await answer(proxy, rx)
+    for _ in range(3):
+        clock.advance(30_000)
+        rx = proxy.uplink(join)
+        assert await answer(proxy, rx) == first
+    await hass.async_block_till_done()
+    assert state_of(hass, PAIRING).state == "stalled"
+    clock.advance(30_000)
+    rx = proxy.uplink(join)
+    assert await answer(proxy, rx) == first

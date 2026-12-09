@@ -11,6 +11,7 @@ import connectsensors as cs
 from homeassistant.components.network import async_get_source_ip
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     ConfigSubentryFlow,
@@ -24,6 +25,7 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -53,10 +55,12 @@ from .const import (
     HEARTBEAT_MAX,
     HEARTBEAT_MIN,
     REGIONS,
+    STATE_PAIRED,
     SUBENTRY_DEVICE,
     SUBENTRY_PROXY,
 )
-from .profiles import default_heartbeat
+from .profiles import default_heartbeat, get_profile
+from .server import NearbyDevice, NetworkServer, _utcnow
 
 PORT_SELECTOR = NumberSelector(
     NumberSelectorConfig(min=1, max=65535, step=1, mode=NumberSelectorMode.BOX)
@@ -283,13 +287,128 @@ class ProxySubentryFlow(ConfigSubentryFlow):
         )
 
 
+def hint_shown(hint: bytes) -> str:
+    """A JOIN hint as the user reads it: the profile's friendly name, else its ID, then
+    the label in parentheses (02 section 11.1)."""
+    profile_id, _, label = hint.decode("ascii").partition(" ")
+    profile = get_profile(profile_id)
+    name = profile.name if profile is not None else profile_id
+    return f"{name} ({label})" if label else name
+
+
+def _age(seconds: int) -> str:
+    return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min"
+
+
 class DeviceSubentryFlow(ConfigSubentryFlow):
-    """Add a device by pairing code (04 section 3.2 and 4.4)."""
+    """Add a device: one heard nearby, or any by pairing code (04 section 3.2 and 4.4,
+    design pairing-discovery 5.4)."""
 
     _code: dict[str, str]
     _name: str
+    _picked: bytes | None = None
+    _re_pair_key: bytes | None = None
+    _re_pair_fcnt: int | None = None
+    _re_pair_eui: str
+
+    def _server(self) -> NetworkServer | None:
+        entry = self._get_entry()
+        return entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        """Nearby devices to pick from, if any; else the code."""
+        server = self._server()
+        if server is None or not server.async_nearby():
+            return await self.async_step_code()
+        return await self.async_step_pick()
+
+    async def async_step_pick(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        """The entries, newest first, and "Another device"."""
+        server = self._server()
+        held = {e.key.hex(): e for e in server.async_nearby()} if server else {}
+        if user_input is not None:
+            choice = user_input["device"]
+            entry = held.get(choice)
+            if choice != "other":
+                self._picked = bytes.fromhex(choice)
+            if (
+                entry is not None
+                and entry.kind == "re_pair"
+                and entry.dev_eui is not None
+                and server is not None
+                and entry.dev_eui in server.devices
+            ):
+                h = cs.parse_header(entry.frame)
+                self._re_pair_key, self._re_pair_eui = entry.key, entry.dev_eui
+                self._re_pair_fcnt = h.fcnt if h is not None else None
+                return await self.async_step_confirm_re_pair()
+            # A nearby device, or one removed here: it is added with its code.
+            return await self.async_step_code()
+        assert server is not None
+        options = [SelectOptionDict(value=k, label=self._label(server, e)) for k, e in held.items()]
+        options.append(SelectOptionDict(value="other", label="other"))
+        return self.async_show_form(
+            step_id="pick",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required("device"): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options,
+                            mode=SelectSelectorMode.LIST,
+                            translation_key="add_device",
+                        )
+                    )
+                }
+            ),
+        )
+
+    @staticmethod
+    def _label(server: NetworkServer, entry: NearbyDevice) -> str:
+        if entry.kind == "re_pair" and entry.dev_eui is not None:
+            if (device := server.devices.get(entry.dev_eui)) is not None:
+                key = "re_pair_label" if device.state == STATE_PAIRED else "pair_label"
+                return server.text(key, {"name": device.name})
+            if (left := server.leaving.get(entry.dev_eui)) is not None:
+                return server.text("removed_label", {"name": left.name})
+        age = int((_utcnow() - entry.first_heard).total_seconds())
+        return server.text(
+            "nearby_label",
+            {"hint": hint_shown(entry.hint), "age": _age(age), "rssi": f"{entry.rssi:.0f}"},
+        )
+
+    async def async_step_confirm_re_pair(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Pair a known device with the keys already held (04 section 4.4 step 1): again
+        if it is paired, or now if its code was entered and it never paired."""
+        server = self._server()
+        device = server.devices.get(self._re_pair_eui) if server else None
+        if server is None or device is None:
+            return self.async_abort(reason="device_removed")
+        paired = device.state == STATE_PAIRED
+        if user_input is None:
+            return self.async_show_form(
+                step_id="confirm_re_pair" if paired else "confirm_pair",
+                description_placeholders={"name": device.name},
+            )
+        started = "re_pair_started" if paired else "pairing_started"
+        if self._re_pair_key is not None:
+            result = server.async_confirm_re_pair(self._re_pair_key)
+            if result == "already_paired":
+                return self.async_abort(reason="already_paired")
+            if result == "started":
+                return self.async_abort(reason=started)
+            # The entry is gone. A device that went on under a pairing after its JOIN
+            # paired another way meanwhile (Review Focus 5).
+            if paired and self._re_pair_fcnt is not None and device.last_fcnt > self._re_pair_fcnt:
+                return self.async_abort(reason="already_paired")
+        # From a code, or the entry expired while the form was open: the user said yes.
+        server.async_start_pairing(device, re_pair_paired=True)
+        return self.async_abort(reason=started)
+
+    async_step_confirm_pair = async_step_confirm_re_pair
+
+    async def async_step_code(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         """Enter the pairing code and a name."""
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -302,7 +421,12 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
             else:
                 entry = self._get_entry()
                 if any(s.unique_id == code["dev_eui"] for s in entry.subentries.values()):
-                    return self.async_abort(reason="already_configured")
+                    server = self._server()
+                    device = server.devices.get(code["dev_eui"]) if server else None
+                    if device is None or device.state != STATE_PAIRED:
+                        return self.async_abort(reason="already_configured")
+                    self._re_pair_key, self._re_pair_eui = None, device.eui
+                    return await self.async_step_confirm_re_pair()
                 self._code = code
                 self._name = (user_input.get(CONF_NAME) or "").strip() or (
                     f"{code['profile']} {code['dev_eui'][-4:].upper()}"
@@ -311,7 +435,7 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
                     return await self.async_step_region_mismatch()
                 return self._create()
         return self.async_show_form(
-            step_id="user",
+            step_id="code",
             data_schema=probatio.Schema(
                 {
                     probatio.Required(CONF_PAIRING_CODE): TextSelector(),
@@ -361,8 +485,11 @@ class DeviceSubentryFlow(ConfigSubentryFlow):
         )
 
     def _create(self) -> SubentryFlowResult:
+        server = self._server()
+        match = server.match_nearby(self._code, self._picked) if server else "waiting"
         return self.async_create_entry(
             title=self._name,
+            description=match,
             data={
                 CONF_DEV_EUI: self._code["dev_eui"],
                 CONF_K_ROOT: self._code["k_root"],

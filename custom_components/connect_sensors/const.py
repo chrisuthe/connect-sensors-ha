@@ -1,5 +1,6 @@
 """Constants for the ConnectSensors integration."""
 
+from datetime import timedelta
 from typing import Final
 
 DOMAIN: Final = "connect_sensors"
@@ -66,6 +67,15 @@ PROXY_TIMEOUT_S: Final = 180
 
 # Spec 02 section 11.3: bootstrap frames processed per minute.
 BOOTSTRAP_PER_MINUTE: Final = 50
+
+# Nearby sensors heard by JOIN (design pairing-discovery 5.3), kept in memory only:
+# gone 2 minutes after last heard, at most 10, the least recently heard dropped.
+NEARBY_EXPIRY: Final = timedelta(minutes=2)
+NEARBY_MAX: Final = 10
+# Sent when a nearby entry is added, updated or removed.
+SIGNAL_NEARBY: Final = f"{DOMAIN}_nearby"
+# Where a nearby entry's notification sends the user.
+NEARBY_LINK: Final = f"/config/integrations/integration/{DOMAIN}"
 
 # Spec 02 section 8.2: counter reservation block size.
 RESERVE_BLOCK: Final = 64

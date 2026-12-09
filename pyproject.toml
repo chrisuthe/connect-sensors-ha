@@ -9,7 +9,7 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "connectsensors==0.4.3",
+    "connectsensors==0.5.0",
     # The reference mailbox server (spec 09), run by the federation tests.
     "cs-mailbox @ git+https://github.com/chrisuthe/ConnectSensors@7e323ed0838c1b6fe473a57d8bda1c7a02b15254#subdirectory=mailbox",
     "mypy==2.4.1",

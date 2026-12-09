@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0
+
+- Require **connectsensors 0.5.0**: the join window and the JOIN hint (spec 02
+  section 11.1, spec 04 section 4.5). Sensors need firmware built on it to pair:
+  an older sensor's JOIN is no longer understood. Paired sensors keep working.
+- **Devices nearby.** An unpaired sensor that is powered on, or whose button is
+  pressed, asks to be paired for 10 minutes. Home Assistant shows a notification
+  for it, and **Add device** lists it with the name it reports, how long ago it was
+  first heard, and its signal. Pick it and paste its pairing code; the dialog says
+  whether the code is for that device. It pairs on its next call, within about
+  40 seconds. Entering the code first still works.
+- **Pairing again without the code.** A known sensor that asks to be paired again
+  (after a factory reset, or after its pairing expired) shows *\<name\> wants to
+  pair again*. Confirm it in **Add device**. A paired device keeps its entities and
+  keeps working on its old pairing until the new one completes.
+- Entering the code of a paired device asks whether to pair it again, instead of
+  refusing it (spec 04 section 4.4 step 1).
+- A JOIN repeated through the sensor's join window is answered for as long as the
+  pairing is open, at most every 4 seconds, and the server keeps answering after a
+  stall is flagged.
+- **Charging.** A sensor that reports whether its battery is charging (spec 03 kind
+  `charging`) gets a diagnostic *Charging* binary sensor.
+
 ## 0.2.3
 
 - Require **connectsensors 0.4.3**. A proxy's messages that arrive slightly out of
