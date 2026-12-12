@@ -56,5 +56,3 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
-          # No brand images yet (follow-up); every other check runs.
-          ignore: brands
